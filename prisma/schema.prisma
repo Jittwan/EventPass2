@@ -1,0 +1,68 @@
+// Exam Registration System — Prisma schema
+//
+// Two models only:
+//   Registration — one event registrant, identified publicly by referenceCode.
+//   Document      — supporting files attached to a registration.
+//
+// Admin auth uses ADMIN_USERNAME / ADMIN_PASSWORD from .env plus a signed
+// JWT session cookie (see src/lib/auth.ts), so no admin table is needed.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Supabase: pooled connection (PgBouncer, :6543) for the app at runtime.
+  // `POSTGRES_PRISMA_URL` / `POSTGRES_URL_NON_POOLING` are the env names the
+  // Vercel <-> Supabase integration injects automatically in production.
+  url       = env("POSTGRES_PRISMA_URL")
+  // Direct connection (:5432) used by `prisma migrate` / `db push`.
+  directUrl = env("POSTGRES_URL_NON_POOLING")
+}
+
+model Registration {
+  id            String   @id @default(cuid())
+  // Public identifier the registrant uses (with their password) to return.
+  referenceCode String   @unique
+
+  // Core fields a real event always asks for.
+  name         String
+  email        String
+  phone        String
+  organization String
+  position     String
+
+  // Event-appropriate optional fields.
+  dietaryRequirement String?
+  tShirtSize         String?
+  note               String?
+
+  // bcrypt hash of the password the registrant sets on submission.
+  passwordHash String
+
+  documents Document[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([email])
+  @@index([createdAt])
+}
+
+model Document {
+  id             String       @id @default(cuid())
+  registrationId String
+  registration   Registration @relation(fields: [registrationId], references: [id], onDelete: Cascade)
+
+  // Original filename shown to users.
+  originalName String
+  // Opaque key understood by the active StorageProvider (see src/lib/storage.ts).
+  storageKey String
+  mimeType   String
+  size       Int
+
+  createdAt DateTime @default(now())
+
+  @@index([registrationId])
+}
