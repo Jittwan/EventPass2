@@ -13,3 +13,6 @@ coverage
 
 # Local uploaded files (local storage driver)
 /storage
+
+# TypeScript incremental build cache
+*.tsbuildinfo

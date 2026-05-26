@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 /**
  * Storage abstraction.
@@ -72,27 +73,76 @@ class LocalStorageProvider implements StorageProvider {
 }
 
 /**
- * Placeholder for a cloud adapter (S3, GCS, Cloudflare R2, ...).
+ * Stores files in a private Supabase Storage bucket. Use this on serverless
+ * hosts (Vercel) where the local filesystem is read-only/ephemeral.
  *
- * To enable: install the SDK, implement the three methods using a bucket from
- * env (e.g. S3_BUCKET / S3_REGION / credentials), then set STORAGE_DRIVER=cloud.
- * Because callers only use the StorageProvider interface, nothing else changes.
+ * Auth uses the service-role key (server-only) so it bypasses RLS; files are
+ * never exposed publicly — they are streamed through /api/files/[id], which
+ * enforces ownership/admin access.
+ *
+ * Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and optionally
+ * SUPABASE_STORAGE_BUCKET (defaults to "documents").
  */
-class CloudStorageProvider implements StorageProvider {
-  private fail(): never {
-    throw new Error(
-      "STORAGE_DRIVER=cloud is selected but no cloud adapter is implemented. " +
-        "Implement CloudStorageProvider in src/lib/storage.ts.",
-    );
+class SupabaseStorageProvider implements StorageProvider {
+  private readonly client: SupabaseClient;
+  private readonly bucket: string;
+  private bucketReady?: Promise<void>;
+
+  constructor() {
+    const url = process.env.SUPABASE_URL;
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!url || !serviceKey) {
+      throw new Error(
+        "STORAGE_DRIVER=cloud requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    this.client = createClient(url, serviceKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    this.bucket = process.env.SUPABASE_STORAGE_BUCKET ?? "documents";
   }
-  async save(): Promise<{ key: string }> {
-    this.fail();
+
+  /** Create the bucket on first use if it doesn't exist (memoized per process). */
+  private ensureBucket(): Promise<void> {
+    if (!this.bucketReady) {
+      this.bucketReady = (async () => {
+        const { data } = await this.client.storage.getBucket(this.bucket);
+        if (!data) {
+          const { error } = await this.client.storage.createBucket(this.bucket, {
+            public: false,
+            fileSizeLimit: 10 * 1024 * 1024,
+          });
+          // Ignore a races where another invocation created it first.
+          if (error && !/already exists/i.test(error.message)) throw error;
+        }
+      })().catch((err) => {
+        // Don't cache a failed check — allow the next call to retry.
+        this.bucketReady = undefined;
+        throw err;
+      });
+    }
+    return this.bucketReady;
   }
-  async read(): Promise<Buffer> {
-    this.fail();
+
+  async save(file: FileInput): Promise<{ key: string }> {
+    await this.ensureBucket();
+    const key = `${randomUUID()}-${safeBaseName(file.originalName)}`;
+    const { error } = await this.client.storage
+      .from(this.bucket)
+      .upload(key, file.buffer, { contentType: file.mimeType, upsert: false });
+    if (error) throw error;
+    return { key };
   }
-  async delete(): Promise<void> {
-    this.fail();
+
+  async read(key: string): Promise<Buffer> {
+    const { data, error } = await this.client.storage.from(this.bucket).download(key);
+    if (error || !data) throw error ?? new Error("File not found");
+    return Buffer.from(await data.arrayBuffer());
+  }
+
+  async delete(key: string): Promise<void> {
+    const { error } = await this.client.storage.from(this.bucket).remove([key]);
+    if (error) throw error;
   }
 }
 
@@ -103,7 +153,7 @@ export function getStorage(): StorageProvider {
   if (instance) return instance;
   const driver = process.env.STORAGE_DRIVER ?? "local";
   if (driver === "cloud") {
-    instance = new CloudStorageProvider();
+    instance = new SupabaseStorageProvider();
   } else {
     instance = new LocalStorageProvider(process.env.UPLOAD_DIR ?? "./storage/uploads");
   }
